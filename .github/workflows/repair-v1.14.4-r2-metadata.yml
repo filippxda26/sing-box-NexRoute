@@ -1,0 +1,69 @@
+name: Repair v1.14.4-r2 compatibility metadata
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/repair-v1.14.4-r2-metadata.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repair-v1.14.4-r2-metadata
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.repository == 'filippxda26/sing-box-NexRoute' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: filippxda26/sing-box-NexRoute
+      TAG: v1.14.4-r2
+    steps:
+      - name: Update only release metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cd "$work"
+          gh release download "$TAG" --pattern release.json --pattern SHA256SUMS
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re
+          manifest = pathlib.Path("release.json")
+          sums = pathlib.Path("SHA256SUMS")
+          old = manifest.read_bytes()
+          data = json.loads(old)
+          assert data["name"] == "sing-box-NexRoute"
+          assert data["tag"] == "v1.14.4-r2"
+          assert data["version"] == "1.14.4-r2"
+          assert data["requires"]["nexroute"] in ("2.0.0", "1.0.0")
+          pattern = rb"(?m)^[0-9a-f]{64} [ *]release\.json\r?$"
+          original_sums = sums.read_bytes()
+          matches = list(re.finditer(pattern, original_sums))
+          assert len(matches) == 1
+          assert matches[0].group()[:64] == hashlib.sha256(old).hexdigest().encode()
+          if data["requires"]["nexroute"] == "1.0.0":
+              pathlib.Path("already-updated").touch()
+          else:
+              new, count = re.subn(rb'("nexroute"\s*:\s*)"2\.0\.0"', rb'\g<1>"1.0.0"', old)
+              assert count == 1
+              data["requires"]["nexroute"] = "1.0.0"
+              assert json.loads(new) == data
+              manifest.write_bytes(new)
+              start = matches[0].start()
+              sums.write_bytes(original_sums[:start] + hashlib.sha256(new).hexdigest().encode() + original_sums[start+64:])
+          PY
+          sha256sum --check --ignore-missing SHA256SUMS
+          if [ ! -e already-updated ]; then
+            gh release upload "$TAG" release.json SHA256SUMS --clobber
+          fi
+          mkdir verified
+          gh release download "$TAG" --pattern release.json --pattern SHA256SUMS --dir verified
+          cmp release.json verified/release.json
+          cmp SHA256SUMS verified/SHA256SUMS
+          cd verified
+          sha256sum --check --ignore-missing SHA256SUMS
+          jq -e '.requires.nexroute == "1.0.0"' release.json

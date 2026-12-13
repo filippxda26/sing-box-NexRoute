@@ -1,0 +1,23 @@
+diff --git a/src/get-openwrt.sh b/src/get-openwrt.sh
+--- a/src/get-openwrt.sh
++++ b/src/get-openwrt.sh
+@@ -40,10 +40,14 @@
+ SDK_URL=https://downloads.openwrt.org/releases/$release/targets/$target/$subtarget/$SDK_PATH.tar.$tarball_suffix
+-rm -rf $SDK_PATH
+-if [ $tarball_suffix = xz ]; then
+-  curl $SDK_URL | tar xJf -
+-elif [ $tarball_suffix = zst ]; then
+-  curl $SDK_URL | tar --zstd -xf -
++rm -rf "$SDK_PATH"
++archive="$SDK_PATH.tar.$tarball_suffix"
++rm -f "$archive"
++curl --fail --location --retry 3 --retry-delay 2 --retry-connrefused --output "$archive" "$SDK_URL"
++if [ "$tarball_suffix" = xz ]; then
++  tar xJf "$archive"
++elif [ "$tarball_suffix" = zst ]; then
++  tar --zstd -xf "$archive"
+ fi
++rm -f "$archive"
+ 
+ full_root=toolchain-*_gcc-${gcc_ver}_${abi}
+ 
