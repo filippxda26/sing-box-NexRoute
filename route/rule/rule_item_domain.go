@@ -63,13 +63,21 @@ func NewRawDomainItem(matcher *domain.Matcher) *DomainItem {
 	}
 }
 
-func (r *DomainItem) Match(metadata *adapter.InboundContext) bool {
-	var domainHost string
-	if metadata.Domain != "" {
-		domainHost = metadata.Domain
-	} else {
-		domainHost = metadata.Destination.Fqdn
+// domainForMatch preserves the destination recovered from FakeIP. Sniffed
+// names (including an outer TLS/QUIC name) must not hide that destination
+// from domain rules. Without a FakeIP domain, keep the usual sniff priority.
+func domainForMatch(metadata *adapter.InboundContext) string {
+	if metadata.FakeIP && metadata.Destination.Fqdn != "" {
+		return metadata.Destination.Fqdn
 	}
+	if metadata.Domain != "" {
+		return metadata.Domain
+	}
+	return metadata.Destination.Fqdn
+}
+
+func (r *DomainItem) Match(metadata *adapter.InboundContext) bool {
+	domainHost := domainForMatch(metadata)
 	if domainHost == "" {
 		return false
 	}
