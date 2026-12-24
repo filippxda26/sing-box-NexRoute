@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -35,9 +36,38 @@ import (
 // separate outbound-only box. Never print or commit the supplied config.
 // No inbound, TUN, firewall rules, cache file or Clash API is started.
 func TestVLESSLiveHTTP3(t *testing.T) {
+	runLiveHTTP3(t, os.Getenv("NEXROUTE_LIVE_LINK_FILE"), "", nil)
+}
+
+// Use independent outbound-only boxes so an unsupported node cannot prevent
+// the other nodes from running. DNS and ECH inputs are shared across all cases.
+func TestGermanyNodesLiveHTTP3(t *testing.T) {
+	dir := os.Getenv("NEXROUTE_LIVE_NODES_DIR")
+	reality := os.Getenv("NEXROUTE_LIVE_LINK_FILE")
+	if dir == "" || reality == "" {
+		t.Skip("set NEXROUTE_LIVE_NODES_DIR and NEXROUTE_LIVE_LINK_FILE")
+	}
+	pinned, ech := liveBrowserLeaksDNS(t)
+	for _, node := range []struct {
+		name, file string
+	}{
+		{name: "reality", file: reality},
+		{name: "ws", file: filepath.Join(dir, "ws.json")},
+		{name: "xhttp", file: filepath.Join(dir, "xhttp.json")},
+		{name: "trojan_grpc", file: filepath.Join(dir, "trojan-grpc.json")},
+		{name: "direct"},
+	} {
+		t.Run(node.name, func(t *testing.T) {
+			runLiveHTTP3(t, node.file, pinned, ech)
+		})
+	}
+}
+
+func runLiveHTTP3(t *testing.T, linkPath, sharedEndpoint string, sharedECH []byte) {
 	configPath := os.Getenv("NEXROUTE_LIVE_CONFIG")
-	linkPath := os.Getenv("NEXROUTE_LIVE_LINK_FILE")
-	if configPath == "" && linkPath == "" {
+	compareNodes := sharedEndpoint != ""
+	directOnly := compareNodes && linkPath == ""
+	if !directOnly && configPath == "" && linkPath == "" {
 		t.Skip("set NEXROUTE_LIVE_LINK_FILE or NEXROUTE_LIVE_CONFIG to a private local file")
 	}
 	tag := os.Getenv("NEXROUTE_LIVE_OUTBOUND")
@@ -52,7 +82,11 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		Outbounds []stdjson.RawMessage `json:"outbounds"`
 		Providers []stdjson.RawMessage `json:"providers"`
 	}
-	if linkPath != "" {
+	if directOnly {
+		raw, err := stdjson.Marshal(map[string]string{"type": "direct", "tag": tag})
+		require.NoError(t, err)
+		config.Outbounds = []stdjson.RawMessage{raw}
+	} else if linkPath != "" {
 		// Read the actual node already loaded by the router. NexRoute's
 		// clash_api command returns a status and a JSON-encoded body.
 		data, err := os.ReadFile(linkPath)
@@ -73,27 +107,42 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		if err := stdjson.Unmarshal([]byte(exported.Body), &body); err != nil {
 			t.Fatal("invalid node export response")
 		}
-		if !strings.HasPrefix(body.URL, "vless://") {
-			t.Fatal("node export did not contain a VLESS link")
-		}
 		parsed, err := link.ParseSubscriptionLink(body.URL)
 		if err != nil {
-			t.Fatal("cannot parse exported VLESS node")
+			t.Fatal("cannot parse exported node")
 		}
-		require.Equal(t, "vless", parsed.Type)
-		vlessOptions, ok := parsed.Options.(*option.VLESSOutboundOptions)
-		require.True(t, ok, "exported node has unexpected options")
-		require.NotNil(t, vlessOptions.TLS, "exported node must use TLS")
-		require.NotNil(t, vlessOptions.TLS.Reality, "exported node must use REALITY")
-		require.True(t, vlessOptions.TLS.Reality.Enabled, "exported node must use REALITY")
-		encoding := "xudp (default)"
-		if vlessOptions.PacketEncoding != nil {
-			encoding = *vlessOptions.PacketEncoding
-			if encoding == "" {
-				encoding = "plain UDP"
+		if !compareNodes {
+			require.Equal(t, "vless", parsed.Type)
+		}
+		switch opts := parsed.Options.(type) {
+		case *option.VLESSOutboundOptions:
+			if !compareNodes {
+				require.NotNil(t, opts.TLS, "exported node must use TLS")
+				require.NotNil(t, opts.TLS.Reality, "exported node must use REALITY")
+				require.True(t, opts.TLS.Reality.Enabled, "exported node must use REALITY")
 			}
+			encoding := "xudp (default)"
+			if opts.PacketEncoding != nil {
+				encoding = *opts.PacketEncoding
+				if encoding == "" {
+					encoding = "plain UDP"
+				}
+			}
+			transport := "tcp"
+			if opts.Transport != nil {
+				transport = opts.Transport.Type
+			}
+			t.Logf("router-exported node: protocol=vless transport=%s packet encoding=%s reality=%v", transport, encoding, opts.TLS != nil && opts.TLS.Reality != nil && opts.TLS.Reality.Enabled)
+		case *option.TrojanOutboundOptions:
+			require.True(t, compareNodes, "Trojan is only supported in node comparison")
+			transport := "tcp"
+			if opts.Transport != nil {
+				transport = opts.Transport.Type
+			}
+			t.Logf("router-exported node: protocol=trojan transport=%s", transport)
+		default:
+			t.Fatal("unsupported node protocol in comparison")
 		}
-		t.Logf("router-exported VLESS/REALITY node: packet encoding=%s", encoding)
 		parsed.Tag = tag
 		raw, err := parsed.MarshalJSONContext(context.Background())
 		if err != nil {
@@ -129,6 +178,8 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 				require.Empty(t, meta.Outbounds, "test supports provider-only selectors")
 				require.NotEmpty(t, meta.Providers, "selector has no providers")
 				providerTags = meta.Providers
+			} else if compareNodes {
+				require.True(t, selectedType == "vless" || selectedType == "trojan" || (directOnly && selectedType == "direct"), "unexpected node protocol")
 			} else {
 				require.Equal(t, "vless", selectedType)
 			}
@@ -150,7 +201,7 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 	// selector that is waiting for its own subscription.
 	const directTag = "live-test-direct"
 	const plainTag = "live-test-plain-udp"
-	compareTransport := os.Getenv("NEXROUTE_LIVE_COMPARE_TRANSPORT") == "1"
+	compareTransport := !compareNodes && os.Getenv("NEXROUTE_LIVE_COMPARE_TRANSPORT") == "1"
 	var providers []stdjson.RawMessage
 	if selectedType == "selector" {
 		delete(fields, "default")
@@ -313,7 +364,14 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		{name: "control", url: "https://fp.impersonate.pro/api/http3", dialer: outbound},
 		{name: "browserleaks", url: "https://quic.browserleaks.com/", dialer: outbound, pinned: os.Getenv("NEXROUTE_LIVE_BROWSERLEAKS_ADDR")},
 	}
-	if compareTransport {
+	if compareNodes {
+		const browserLeaksURL = "https://quic.browserleaks.com/"
+		attemptCount = 1
+		targets = []liveTarget{
+			{name: "no_ech", url: browserLeaksURL, dialer: outbound, pinned: sharedEndpoint},
+			{name: "ech", url: browserLeaksURL, dialer: outbound, pinned: sharedEndpoint, ech: sharedECH},
+		}
+	} else if compareTransport {
 		pinned, ech := liveBrowserLeaksDNS(t)
 		directOutbound, ok := instance.Outbound().Outbound(directTag)
 		require.True(t, ok)
