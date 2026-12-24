@@ -149,6 +149,8 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 	// A subscription must be fetched through direct, not through the empty
 	// selector that is waiting for its own subscription.
 	const directTag = "live-test-direct"
+	const plainTag = "live-test-plain-udp"
+	compareTransport := os.Getenv("NEXROUTE_LIVE_COMPARE_TRANSPORT") == "1"
 	var providers []stdjson.RawMessage
 	if selectedType == "selector" {
 		delete(fields, "default")
@@ -188,9 +190,39 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 	require.NoError(t, err)
 	direct, err := stdjson.Marshal(map[string]string{"type": "direct", "tag": directTag})
 	require.NoError(t, err)
+	outboundConfigs := []stdjson.RawMessage{direct, selected}
+	var plainSkip string
+	if compareTransport {
+		require.Equal(t, "vless", selectedType, "transport comparison requires the exported static node")
+		var meta struct {
+			Flow           string  `json:"flow"`
+			PacketEncoding *string `json:"packet_encoding"`
+		}
+		if err := stdjson.Unmarshal(selected, &meta); err != nil {
+			t.Fatal("cannot read node transport metadata")
+		}
+		require.True(t, meta.PacketEncoding == nil || *meta.PacketEncoding == "xudp", "comparison requires XUDP on the original node")
+		t.Logf("original VLESS flow=%q", meta.Flow)
+		if meta.Flow != "" {
+			// Plain VLESS CommandUDP is incompatible with Vision in the
+			// VLESS protocol implementation. Never clear the user's flow
+			// or misclassify a flow mismatch as an ECH-specific failure.
+			plainSkip = "plain VLESS UDP is incompatible with configured flow; server support not established"
+		} else {
+			var plainFields map[string]stdjson.RawMessage
+			if err := stdjson.Unmarshal(selected, &plainFields); err != nil {
+				t.Fatal("cannot clone node options")
+			}
+			plainFields["tag"], _ = stdjson.Marshal(plainTag)
+			plainFields["packet_encoding"] = stdjson.RawMessage(`""`)
+			plain, err := stdjson.Marshal(plainFields)
+			require.NoError(t, err)
+			outboundConfigs = append(outboundConfigs, plain)
+		}
+	}
 	isolated, err := stdjson.Marshal(map[string]any{
 		"log":       map[string]any{"disabled": true},
-		"outbounds": []stdjson.RawMessage{direct, selected},
+		"outbounds": outboundConfigs,
 		"providers": providers,
 		"dns": map[string]any{
 			"servers": []map[string]string{{"type": "local", "tag": "local"}},
@@ -273,12 +305,64 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		dialer    adapter.Outbound
 		ech       []byte
 		pinned    string
+		curves    []tls.CurveID
+		skip      string
 	}
+	attemptCount := 2
 	targets := []liveTarget{
 		{name: "control", url: "https://fp.impersonate.pro/api/http3", dialer: outbound},
 		{name: "browserleaks", url: "https://quic.browserleaks.com/", dialer: outbound, pinned: os.Getenv("NEXROUTE_LIVE_BROWSERLEAKS_ADDR")},
 	}
-	if os.Getenv("NEXROUTE_LIVE_COMPARE_ECH") == "1" {
+	if compareTransport {
+		pinned, ech := liveBrowserLeaksDNS(t)
+		directOutbound, ok := instance.Outbound().Outbound(directTag)
+		require.True(t, ok)
+		require.Equal(t, "direct", directOutbound.Type())
+		var plainOutbound adapter.Outbound
+		if plainSkip == "" {
+			plainOutbound, ok = instance.Outbound().Outbound(plainTag)
+			require.True(t, ok)
+			require.Equal(t, "vless", plainOutbound.Type())
+		}
+		const browserLeaksURL = "https://quic.browserleaks.com/"
+		// First handshakes only, no session reuse: the original failure
+		// occurs before the first handshake completes.
+		attemptCount = 1
+		targets = nil
+		for _, path := range []struct {
+			name   string
+			dialer adapter.Outbound
+			skip   string
+		}{
+			{name: "xudp", dialer: outbound},
+			{name: "direct", dialer: directOutbound},
+			{name: "plain_udp", dialer: plainOutbound, skip: plainSkip},
+		} {
+			for _, group := range []struct {
+				name   string
+				curves []tls.CurveID
+			}{
+				// Keep the same hybrid-capable preference as the known
+				// reproducer. X25519-only is the size/curve control.
+				{name: "hybrid", curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}},
+				{name: "x25519", curves: []tls.CurveID{tls.X25519}},
+			} {
+				for _, echEnabled := range []bool{false, true} {
+					mode := "no_ech"
+					var config []byte
+					if echEnabled {
+						mode = "ech"
+						config = ech
+					}
+					targets = append(targets, liveTarget{
+						name: path.name + "_" + group.name + "_" + mode,
+						url: browserLeaksURL, dialer: path.dialer, pinned: pinned,
+						ech: config, curves: group.curves, skip: path.skip,
+					})
+				}
+			}
+		}
+	} else if os.Getenv("NEXROUTE_LIVE_COMPARE_ECH") == "1" {
 		pinned, ech := liveBrowserLeaksDNS(t)
 		directOutbound, ok := instance.Outbound().Outbound(directTag)
 		require.True(t, ok)
@@ -298,13 +382,21 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 	// A fresh HTTP/3 transport for each request; no HTTP/2 or HTTP/1 fallback.
 	for _, target := range targets {
 		t.Run(target.name, func(t *testing.T) {
+			if target.skip != "" {
+				t.Skip(target.skip)
+			}
+			curves := target.curves
+			if len(curves) == 0 {
+				curves = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+			}
+			t.Logf("configured TLS groups=%v, ECH requested=%v", curves, len(target.ech) != 0)
 			cache := tls.NewLRUClientSessionCache(4)
-			for attempt := 1; attempt <= 2; attempt++ {
+			for attempt := 1; attempt <= attemptCount; attempt++ {
 				requestCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				tlsConfig := &tls.Config{
 					MinVersion:         tls.VersionTLS13,
 					ClientSessionCache: cache,
-					CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
+					CurvePreferences:   curves,
 				}
 				tlsConfig.EncryptedClientHelloConfigList = target.ech
 				transport := &http3.Transport{
