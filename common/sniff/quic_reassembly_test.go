@@ -152,6 +152,27 @@ func TestQUICClientHelloReassembly(t *testing.T) {
 	t.Run("duplicate_datagram", func(t *testing.T) {
 		verifyReassembly(t, [][]byte{first, first, last}, name)
 	})
+	t.Run("conflicting_overlap_rejected", func(t *testing.T) {
+		var metadata adapter.InboundContext
+		err := sniff.PeekPacket(context.Background(), &metadata, first, sniff.QUICClientHello)
+		require.ErrorIs(t, err, sniff.ErrNeedMoreData)
+		changed := bytes.Clone(hello)
+		changed[mid-5] ^= 0xff
+		conflict := reassemblyInitial(t, changed, mid-10, len(hello), 2, true)
+		err = sniff.PeekPacket(context.Background(), &metadata, conflict, sniff.QUICClientHello)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, sniff.ErrNeedMoreData)
+		require.Empty(t, metadata.Domain)
+		require.Nil(t, metadata.SniffContext)
+	})
+	t.Run("standalone_0rtt_is_not_initial", func(t *testing.T) {
+		var metadata adapter.InboundContext
+		err := sniff.PeekPacket(context.Background(), &metadata, reassemblyEarly(t), sniff.QUICClientHello)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, sniff.ErrNeedMoreData)
+		require.Empty(t, metadata.Domain)
+		require.Nil(t, metadata.SniffContext)
+	})
 	t.Run("coalesced_initial_and_0rtt", func(t *testing.T) {
 		initial := reassemblyInitial(t, hello, 0, len(hello), 1, true)
 		datagram := append(bytes.Clone(initial), reassemblyEarly(t)...)
@@ -178,6 +199,19 @@ func TestQUICClientHelloECHReassembly(t *testing.T) {
 		reordered := append([][]byte(nil), packets...)
 		reordered[0], reordered[1] = reordered[1], reordered[0]
 		verifyReassembly(t, reordered, name)
+	})
+	t.Run("overlapping_retransmitted_fragments", func(t *testing.T) {
+		overlap := reassemblyInitial(t, hello, 900, min(1900, len(hello)), 9, true)
+		sequence := [][]byte{packets[0], packets[0], overlap}
+		// If there are more than two fragments, continue beyond the overlap.
+		for start := min(1900, len(hello)); start < len(hello); start += 1000 {
+			sequence = append(sequence, reassemblyInitial(t, hello, start, min(start+1000, len(hello)), byte(len(sequence)+10), true))
+		}
+		verifyReassembly(t, sequence, name)
+	})
+	t.Run("interleaved_0rtt", func(t *testing.T) {
+		sequence := append([][]byte{packets[0], reassemblyEarly(t)}, packets[1:]...)
+		verifyReassembly(t, sequence, name)
 	})
 	t.Run("coalesced_final_initial_and_0rtt", func(t *testing.T) {
 		combined := append([][]byte(nil), packets...)

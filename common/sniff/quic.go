@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
+	"sort"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/ja3"
@@ -26,7 +27,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	if err != nil {
 		return err
 	}
-	if typeByte&0x40 == 0 {
+	if typeByte&0xc0 != 0xc0 {
 		return E.New("bad type byte")
 	}
 	var versionNumber uint32
@@ -38,7 +39,11 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		return E.New("bad version")
 	}
 	packetType := (typeByte & 0x30) >> 4
-	if packetType == 0 && versionNumber == qtls.Version2 || packetType == 2 && versionNumber != qtls.Version2 || packetType > 2 {
+	initialType, earlyType := byte(0), byte(1)
+	if versionNumber == qtls.Version2 {
+		initialType, earlyType = 1, 2
+	}
+	if packetType != initialType && packetType != earlyType {
 		return E.New("bad packet type")
 	}
 
@@ -67,6 +72,25 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		return err
 	}
 
+	// Initial and 0-RTT have different headers and encryption keys. When a
+	// ClientHello is incomplete, an interleaved early-data packet on the same
+	// connection is opaque to the sniffer, not a reason to stop reassembly.
+	state, _ := metadata.SniffContext.(*quicSniffState)
+	sameConnection := state != nil && state.version == versionNumber && bytes.Equal(state.dcid, destConnID)
+	if packetType == earlyType {
+		packetLen, err := qtls.ReadUvarint(reader)
+		if err != nil {
+			return err
+		}
+		if packetLen < 20 || packetLen > uint64(reader.Len()) {
+			return os.ErrInvalid
+		}
+		if sameConnection {
+			return ErrNeedMoreData
+		}
+		return E.New("0-RTT without matching Initial")
+	}
+
 	tokenLen, err := qtls.ReadUvarint(reader)
 	if err != nil {
 		return err
@@ -83,7 +107,9 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	}
 
 	hdrLen := int(reader.Size()) - reader.Len()
-	if hdrLen+int(packetLen) > len(packet) {
+	// The header protection sample starts four bytes after the PN offset.
+	// Keep it within this packet, not a coalesced packet that follows it.
+	if packetLen < 4+aes.BlockSize || packetLen > uint64(reader.Len()) {
 		return os.ErrInvalid
 	}
 
@@ -287,46 +313,34 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 			return os.ErrInvalid
 		}
 	}
-	if metadata.SniffContext != nil {
-		fragments = append(fragments, metadata.SniffContext.([]qCryptoFragment)...)
-		metadata.SniffContext = nil
+	// Keep fragments from this Initial connection only. A changed destination
+	// connection ID (for example after Retry) must not reuse old CRYPTO bytes.
+	if sameConnection {
+		fragments = append(fragments, state.fragments...)
 	}
-	var frameLen uint64
-	for _, fragment := range fragments {
-		frameLen += fragment.length
+	metadata.SniffContext = nil
+	fragments, err = mergeQUICCryptoFragments(fragments)
+	if err != nil {
+		return err
 	}
-	// The reassembled CRYPTO data is a TLS ClientHello, whose record length is written just
-	// below as a uint16 — so the format already tops out at 65535 bytes. A stream of valid
-	// Initial packets whose CRYPTO fragments sum past that is not a real handshake but an
-	// attempt to make the sniffer accumulate and re-copy unbounded data across packets (the
-	// per-packet read timeout is the only other limit). Refuse it; a genuine ClientHello is
-	// far smaller. This also keeps the int() conversion below in range on 32-bit builds.
-	if frameLen > 0xFFFF {
-		return os.ErrInvalid
+	metadata.Protocol = C.ProtocolQUIC
+	var contiguous []byte
+	if len(fragments) > 0 && fragments[0].offset == 0 {
+		contiguous = fragments[0].payload
 	}
-	buffer := buf.NewSize(5 + int(frameLen))
+	// The TLS record length must be the contiguous bytes actually assembled,
+	// not the sum of overlapping or duplicated CRYPTO ranges.
+	buffer := buf.NewSize(5 + len(contiguous))
 	defer buffer.Release()
 	buffer.WriteByte(0x16)
 	binary.Write(buffer, binary.BigEndian, uint16(0x0303))
-	binary.Write(buffer, binary.BigEndian, uint16(frameLen))
-	var index uint64
-	var length int
-find:
-	for {
-		for _, fragment := range fragments {
-			if fragment.offset == index && fragment.length > 0 {
-				buffer.Write(fragment.payload)
-				index = fragment.offset + fragment.length
-				length++
-				continue find
-			}
-		}
-		break
-	}
-	metadata.Protocol = C.ProtocolQUIC
+	binary.Write(buffer, binary.BigEndian, uint16(len(contiguous)))
+	buffer.Write(contiguous)
 	fingerprint, err := ja3.Compute(buffer.Bytes())
 	if err != nil {
-		metadata.SniffContext = fragments
+		metadata.SniffContext = &quicSniffState{
+			version: versionNumber, dcid: destConnID, fragments: fragments,
+		}
 		return E.Cause1(ErrNeedMoreData, err)
 	}
 	metadata.Domain = fingerprint.ServerName
@@ -387,6 +401,56 @@ func count(slices []uint8, value uint8) int {
 		}
 	}
 	return times
+}
+
+type quicSniffState struct {
+	version   uint32
+	dcid      []byte
+	fragments []qCryptoFragment
+}
+
+// mergeQUICCryptoFragments returns sorted, disjoint ranges. Identical
+// retransmissions do not grow the state; conflicting overlap is invalid.
+// Bound the end offset before any allocation or conversion to int.
+func mergeQUICCryptoFragments(fragments []qCryptoFragment) ([]qCryptoFragment, error) {
+	const maxCryptoLength = uint64(0xffff)
+	for _, fragment := range fragments {
+		if fragment.offset > maxCryptoLength || fragment.length > maxCryptoLength-fragment.offset ||
+			fragment.length != uint64(len(fragment.payload)) {
+			return nil, os.ErrInvalid
+		}
+	}
+	sort.SliceStable(fragments, func(i, j int) bool {
+		return fragments[i].offset < fragments[j].offset
+	})
+	merged := make([]qCryptoFragment, 0, len(fragments))
+	for _, fragment := range fragments {
+		if fragment.length == 0 {
+			continue
+		}
+		if len(merged) == 0 {
+			merged = append(merged, fragment)
+			continue
+		}
+		last := &merged[len(merged)-1]
+		lastEnd := last.offset + last.length
+		if fragment.offset > lastEnd {
+			merged = append(merged, fragment)
+			continue
+		}
+		overlap := min(lastEnd-fragment.offset, fragment.length)
+		start := int(fragment.offset - last.offset)
+		if !bytes.Equal(last.payload[start:start+int(overlap)], fragment.payload[:int(overlap)]) {
+			return nil, os.ErrInvalid
+		}
+		if overlap < fragment.length {
+			// A fragment may share its backing array with another frame from the
+			// same datagram. Force append to allocate instead of overwriting it.
+			last.payload = append(last.payload[:len(last.payload):len(last.payload)], fragment.payload[int(overlap):]...)
+			last.length = uint64(len(last.payload))
+		}
+	}
+	return merged, nil
 }
 
 type qCryptoFragment struct {
