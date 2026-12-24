@@ -35,9 +35,21 @@ func appendQUICVarint(b []byte, value uint64) []byte {
 // the frames inside.
 func sealQUICInitial(t *testing.T, payload []byte) []byte {
 	t.Helper()
+	return sealQUICTestPacket(t, payload, 0, false)
+}
+
+// sealQUICTestPacket uses distinct packet numbers for a sequence of Initials.
+// For an opaque 0-RTT test packet, use a separate synthetic early traffic secret;
+// this is not a session ticket or a complete resumed TLS handshake.
+func sealQUICTestPacket(t *testing.T, payload []byte, number byte, early bool) []byte {
+	t.Helper()
 	destConnID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	initialSecret := hkdf.Extract(crypto.SHA256.New, destConnID, qtls.SaltV1)
 	secret := qtls.HKDFExpandLabel(crypto.SHA256, initialSecret, []byte{}, "client in", crypto.SHA256.Size())
+	if early {
+		secret = make([]byte, crypto.SHA256.Size())
+		secret[0] = 0x42
+	}
 	key := qtls.HKDFExpandLabel(crypto.SHA256, secret, []byte{}, qtls.HKDFLabelKeyV1, 16)
 	iv := qtls.HKDFExpandLabel(crypto.SHA256, secret, []byte{}, qtls.HKDFLabelIVV1, 12)
 	hpKey := qtls.HKDFExpandLabel(crypto.SHA256, secret, []byte{}, qtls.HKDFLabelHeaderProtectionV1, 16)
@@ -46,18 +58,25 @@ func sealQUICInitial(t *testing.T, payload []byte) []byte {
 	lengthField := uint64(pnLength + len(payload) + 16) // + AEAD tag
 
 	var header []byte
-	header = append(header, 0xc0) // long header, fixed bit, Initial, 1-byte packet number
+	firstByte := byte(0xc0) // long header, fixed bit, Initial, 1-byte packet number
+	if early {
+		firstByte = 0xd0 // 0-RTT long header
+	}
+	header = append(header, firstByte)
 	header = binary.BigEndian.AppendUint32(header, qtls.Version1)
 	header = append(header, byte(len(destConnID)))
 	header = append(header, destConnID...)
 	header = append(header, 0x00) // source connection id length
-	header = append(header, 0x00) // token length
+	if !early {
+		header = append(header, 0x00) // token length (Initial only)
+	}
 	header = appendQUICVarint(header, lengthField)
 	pnOffset := len(header)
-	header = append(header, 0x00) // packet number = 0
+	header = append(header, number)
 
 	cipher := qtls.AEADAESGCMTLS13(key, iv)
-	nonce := make([]byte, cipher.NonceSize()) // packet number 0
+	nonce := make([]byte, cipher.NonceSize())
+	nonce[len(nonce)-1] = number
 	sealed := cipher.Seal(nil, nonce, payload, header)
 	packet := append(append([]byte{}, header...), sealed...)
 
