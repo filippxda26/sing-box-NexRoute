@@ -341,10 +341,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
-	for _, buffer := range packetBuffers {
-		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
-		N.PutPacketBuffer(buffer)
-	}
+	conn = replaySniffedPackets(conn, packetBuffers)
 	if selectedRule != nil {
 		metadata.RouteRule = selectedRule.String()
 	}
@@ -365,6 +362,16 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
 	}
 	return nil
+}
+
+// replaySniffedPackets returns the packets retained during route sniffing to the
+// input connection. Ownership of the packet buffers is transferred to the wrappers.
+func replaySniffedPackets(conn N.PacketConn, packetBuffers []*N.PacketBuffer) N.PacketConn {
+	for _, buffer := range packetBuffers {
+		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
+		N.PutPacketBuffer(buffer)
+	}
+	return conn
 }
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
