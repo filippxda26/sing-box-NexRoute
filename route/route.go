@@ -367,7 +367,10 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 // replaySniffedPackets returns the packets retained during route sniffing to the
 // input connection. Ownership of the packet buffers is transferred to the wrappers.
 func replaySniffedPackets(conn N.PacketConn, packetBuffers []*N.PacketBuffer) N.PacketConn {
-	for _, buffer := range packetBuffers {
+	// Each cached connection returns its own packet before reading the wrapped
+	// connection. Wrap from last to first to preserve the original arrival order.
+	for i := len(packetBuffers) - 1; i >= 0; i-- {
+		buffer := packetBuffers[i]
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
 		N.PutPacketBuffer(buffer)
 	}
