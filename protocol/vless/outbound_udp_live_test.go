@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/parser/link"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -32,8 +33,9 @@ import (
 // No inbound, TUN, firewall rules, cache file or Clash API is started.
 func TestVLESSLiveHTTP3(t *testing.T) {
 	configPath := os.Getenv("NEXROUTE_LIVE_CONFIG")
-	if configPath == "" {
-		t.Skip("set NEXROUTE_LIVE_CONFIG to a private local sing-box JSON config")
+	linkPath := os.Getenv("NEXROUTE_LIVE_LINK_FILE")
+	if configPath == "" && linkPath == "" {
+		t.Skip("set NEXROUTE_LIVE_LINK_FILE or NEXROUTE_LIVE_CONFIG to a private local file")
 	}
 	tag := os.Getenv("NEXROUTE_LIVE_OUTBOUND")
 	if tag == "" {
@@ -43,14 +45,64 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 	if node == "" {
 		node = "reality-Germany"
 	}
-	data, err := os.ReadFile(configPath)
-	require.NoError(t, err, "read local configuration")
 	var config struct {
 		Outbounds []stdjson.RawMessage `json:"outbounds"`
 		Providers []stdjson.RawMessage `json:"providers"`
 	}
-	if err := stdjson.Unmarshal(data, &config); err != nil {
-		t.Fatal("invalid local JSON configuration")
+	if linkPath != "" {
+		// Read the actual node already loaded by the router. NexRoute's
+		// clash_api command returns a status and a JSON-encoded body.
+		data, err := os.ReadFile(linkPath)
+		if err != nil {
+			t.Fatal("cannot read private node export")
+		}
+		var exported struct {
+			Status int    `json:"status"`
+			Body   string `json:"body"`
+		}
+		if err := stdjson.Unmarshal(data, &exported); err != nil {
+			t.Fatal("invalid node export JSON")
+		}
+		require.Equal(t, http.StatusOK, exported.Status, "router node export HTTP status")
+		var body struct {
+			URL string `json:"url"`
+		}
+		if err := stdjson.Unmarshal([]byte(exported.Body), &body); err != nil {
+			t.Fatal("invalid node export response")
+		}
+		if !strings.HasPrefix(body.URL, "vless://") {
+			t.Fatal("node export did not contain a VLESS link")
+		}
+		parsed, err := link.ParseSubscriptionLink(body.URL)
+		if err != nil {
+			t.Fatal("cannot parse exported VLESS node")
+		}
+		require.Equal(t, "vless", parsed.Type)
+		vlessOptions, ok := parsed.Options.(*option.VLESSOutboundOptions)
+		require.True(t, ok, "exported node has unexpected options")
+		require.NotNil(t, vlessOptions.TLS, "exported node must use TLS")
+		require.NotNil(t, vlessOptions.TLS.Reality, "exported node must use REALITY")
+		require.True(t, vlessOptions.TLS.Reality.Enabled, "exported node must use REALITY")
+		encoding := "xudp (default)"
+		if vlessOptions.PacketEncoding != nil {
+			encoding = *vlessOptions.PacketEncoding
+			if encoding == "" {
+				encoding = "plain UDP"
+			}
+		}
+		t.Logf("router-exported VLESS/REALITY node: packet encoding=%s", encoding)
+		parsed.Tag = tag
+		raw, err := parsed.MarshalJSONContext(context.Background())
+		if err != nil {
+			t.Fatal("cannot encode exported node options")
+		}
+		config.Outbounds = []stdjson.RawMessage{raw}
+	} else {
+		data, err := os.ReadFile(configPath)
+		require.NoError(t, err, "read local configuration")
+		if err := stdjson.Unmarshal(data, &config); err != nil {
+			t.Fatal("invalid local JSON configuration")
+		}
 	}
 	var selected stdjson.RawMessage
 	var selectedType string
@@ -129,7 +181,7 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 			require.True(t, found, "selected provider not found: %s", providerTag)
 		}
 	}
-	selected, err = stdjson.Marshal(fields)
+	selected, err := stdjson.Marshal(fields)
 	require.NoError(t, err)
 	direct, err := stdjson.Marshal(map[string]string{"type": "direct", "tag": directTag})
 	require.NoError(t, err)
@@ -169,7 +221,9 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		var candidate adapter.Outbound
 		// Native remote providers fetch asynchronously after PreStart.
 		// Match the exact node name or its provider-qualified runtime tag.
-		require.Eventually(t, func() bool {
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) {
+			matched := func() bool {
 			for _, member := range selector.All() {
 				matches := member == node
 				for _, providerTag := range providerTags {
@@ -185,7 +239,22 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 				}
 			}
 			return false
-		}, 45*time.Second, 200*time.Millisecond, "subscription did not load the requested node")
+			}()
+			if matched {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if candidate == nil {
+			members := selector.All()
+			t.Logf("provider selector member count: %d", len(members))
+			for _, member := range members {
+				if !strings.Contains(member, "://") {
+					t.Logf("available member: %s", member)
+				}
+			}
+			t.Fatal("subscription did not load the requested node; use router node export")
+		}
 		require.Equal(t, "vless", candidate.Type(), "selected node must be VLESS")
 		t.Logf("selected provider node: %s (%s)", actualTag, candidate.Type())
 		// Dial the exact resolved member, not the default direct outbound.
