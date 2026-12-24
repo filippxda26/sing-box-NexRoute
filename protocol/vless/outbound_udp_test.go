@@ -143,7 +143,7 @@ func TestVLESSUDPDatagramRoundTrip(t *testing.T) {
 						PacketEncoding: encoding.value,
 					})
 					require.NoError(t, err)
-					require.Equal(t, encoding.value == nil || *encoding.value == "xudp", out.xudp)
+					require.Equal(t, encoding.value == nil || *encoding.value == "xudp", out.(*Outbound).xudp)
 					client, err := out.ListenPacket(ctx, destination)
 					require.NoError(t, err)
 					defer client.Close()
