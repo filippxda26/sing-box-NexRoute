@@ -15,8 +15,10 @@ type ExchangeStrategy = func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 
 func parallelStrategy(servers []adapter.DNSTransport, logger logger.ContextLogger, timeout time.Duration) ExchangeStrategy {
 	return func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		parentCtx := ctx
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
+		preferHTTPSAnswer := len(message.Question) == 1 && message.Question[0].Qtype == mDNS.TypeHTTPS
 		type result struct {
 			response *mDNS.Msg
 			err      error
@@ -35,6 +37,7 @@ func parallelStrategy(servers []adapter.DNSTransport, logger logger.ContextLogge
 			}()
 		}
 		var lastErr error
+		var firstNegative *mDNS.Msg
 		for range servers {
 			select {
 			case result := <-results:
@@ -42,10 +45,26 @@ func parallelStrategy(servers []adapter.DNSTransport, logger logger.ContextLogge
 					lastErr = result.err
 					continue
 				}
+				// For HTTPS queries, a fast negative reply must not hide an
+				// available service binding from another member of this
+				// explicitly parallel resolver group. Do not require ECH:
+				// valid HTTPS answers without ECH and CNAMEs remain valid.
+				if preferHTTPSAnswer && (result.response.Rcode == mDNS.RcodeNameError || len(result.response.Answer) == 0) {
+					if firstNegative == nil {
+						firstNegative = result.response
+					}
+					continue
+				}
 				return result.response, nil
 			case <-ctx.Done():
+				if firstNegative != nil && parentCtx.Err() != context.Canceled {
+					return firstNegative, nil
+				}
 				return nil, ctx.Err()
 			}
+		}
+		if firstNegative != nil {
+			return firstNegative, nil
 		}
 		return nil, lastErr
 	}

@@ -144,8 +144,7 @@ func TestDNSHTTPSCache(t *testing.T) {
 		c.cache.AddWithLifetime(key, r.Copy(), time.Millisecond)
 		s.answer = func(q *mDNS.Msg) *mDNS.Msg { return echDNSAnswer(q, 60, newECH) }
 		require.Eventually(t, func() bool {
-			_, _, stale := c.loadResponse(key)
-			r, _, _ := c.loadResponse(key)
+			r, _, stale := c.loadResponse(key)
 			return r == nil && !stale
 		}, time.Second, 5*time.Millisecond)
 		requireECHAnswer(t, echQuery(t, c, s, mDNS.TypeHTTPS, opts), newECH)
@@ -178,16 +177,30 @@ func TestDNSHTTPSCache(t *testing.T) {
 	t.Run("family_hint_filter_must_not_leak_between_queries", func(t *testing.T) {
 		c := echClient()
 		s := makeServer("primary", 60, oldECH)
-		ipv4 := adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only}
-		requireECHAnswer(t, echQuery(t, c, s, mDNS.TypeHTTPS, ipv4), oldECH)
-		r := echQuery(t, c, s, mDNS.TypeHTTPS, opts)
-		requireECHAnswer(t, r, oldECH)
-		for _, rr := range r.Answer {
-			var hasIPv6 bool
-			for _, value := range rr.(*mDNS.HTTPS).Value {
-				hasIPv6 = hasIPv6 || value.Key() == mDNS.SVCB_IPV6HINT
+		for _, strategy := range []C.DomainStrategy{
+			C.DomainStrategyIPv4Only, C.DomainStrategyIPv6Only, opts.Strategy,
+			C.DomainStrategyIPv6Only, C.DomainStrategyIPv4Only, opts.Strategy,
+		} {
+			r := echQuery(t, c, s, mDNS.TypeHTTPS, adapter.DNSQueryOptions{Strategy: strategy})
+			requireECHAnswer(t, r, oldECH)
+			for _, rr := range r.Answer {
+				var hasIPv4, hasIPv6 bool
+				for _, value := range rr.(*mDNS.HTTPS).Value {
+					hasIPv4 = hasIPv4 || value.Key() == mDNS.SVCB_IPV4HINT
+					hasIPv6 = hasIPv6 || value.Key() == mDNS.SVCB_IPV6HINT
+				}
+				require.Equal(t, strategy != C.DomainStrategyIPv6Only, hasIPv4)
+				require.Equal(t, strategy != C.DomainStrategyIPv4Only, hasIPv6)
 			}
-			require.True(t, hasIPv6, "unrestricted query inherited cached IPv4-only filtering")
+		}
+		require.Equal(t, int32(3), s.queryCount.Load())
+		q := new(mDNS.Msg).SetQuestion(echTestName, mDNS.TypeHTTPS)
+		keys := make(map[string]bool)
+		for _, strategy := range []C.DomainStrategy{C.DomainStrategyIPv4Only, C.DomainStrategyIPv6Only, opts.Strategy} {
+			key := c.newCacheKey(s, q.Question[0], q, adapter.DNSQueryOptions{Strategy: strategy})
+			require.False(t, keys[key.persistentName()])
+			require.NotEqual(t, s.Tag(), key.persistentName(), "old persistent key must not be reused")
+			keys[key.persistentName()] = true
 		}
 	})
 	t.Run("zero_ttl_must_not_be_extended_by_other_records", func(t *testing.T) {
@@ -200,5 +213,12 @@ func TestDNSHTTPSCache(t *testing.T) {
 		}
 		r := echQuery(t, c, s, mDNS.TypeHTTPS, opts)
 		require.Zero(t, r.Answer[0].Header().Ttl, "zero TTL was extended by another record")
+		require.Zero(t, r.Answer[1].Header().Ttl)
+		echQuery(t, c, s, mDNS.TypeHTTPS, opts)
+		require.Equal(t, int32(2), s.queryCount.Load(), "zero TTL response must not be cached")
+		// Explicit TTL rewrite is still honored, by design.
+		ttl := uint32(60)
+		r = echQuery(t, c, s, mDNS.TypeHTTPS, adapter.DNSQueryOptions{RewriteTTL: &ttl})
+		require.Equal(t, ttl, r.Answer[0].Header().Ttl)
 	})
 }

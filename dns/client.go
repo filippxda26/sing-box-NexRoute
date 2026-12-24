@@ -95,6 +95,7 @@ type dnsCacheKey struct {
 	transportTag string
 	clientSubnet netip.Prefix
 	environment  uint64
+	httpsFamily  uint8
 }
 
 type dnsExchangeKey struct {
@@ -110,6 +111,11 @@ func (k dnsCacheKey) persistentName() string {
 	if k.environment != 0 {
 		name += "\x01" + strconv.FormatUint(k.environment, 36)
 	}
+	// Old persistent HTTPS entries could contain already-filtered hints.
+	// Version all HTTPS keys so that none of those entries are reused.
+	if k.Qtype == dns.TypeHTTPS {
+		name += "\x02https-v2-" + strconv.Itoa(int(k.httpsFamily))
+	}
 	return name
 }
 
@@ -124,11 +130,23 @@ func (c *Client) newCacheKey(transport adapter.DNSTransport, question dns.Questi
 			clientSubnet = clientSubnetFromMessage(message)
 		}
 	}
+	// HTTPS answers are filtered before storage; only the two exclusive
+	// address-family strategies change their contents.
+	var httpsFamily uint8
+	if question.Qtype == dns.TypeHTTPS {
+		switch options.Strategy {
+		case C.DomainStrategyIPv4Only:
+			httpsFamily = 4
+		case C.DomainStrategyIPv6Only:
+			httpsFamily = 6
+		}
+	}
 	return dnsCacheKey{
 		Question:     question,
 		transportTag: transport.Tag(),
 		clientSubnet: clientSubnet,
 		environment:  c.environmentHash(transport),
+		httpsFamily:  httpsFamily,
 	}
 }
 
@@ -201,6 +219,7 @@ func extractNegativeTTL(response *dns.Msg) (uint32, bool) {
 
 func computeTimeToLive(response *dns.Msg) uint32 {
 	var timeToLive uint32
+	var foundTTL bool
 	if len(response.Answer) == 0 {
 		if soaTTL, hasSOA := extractNegativeTTL(response); hasSOA {
 			return soaTTL
@@ -211,8 +230,10 @@ func computeTimeToLive(response *dns.Msg) uint32 {
 			if record.Header().Rrtype == dns.TypeOPT {
 				continue
 			}
-			if timeToLive == 0 || record.Header().Ttl > 0 && record.Header().Ttl < timeToLive {
+			// A zero TTL is a real minimum, not an uninitialized value.
+			if !foundTTL || record.Header().Ttl < timeToLive {
 				timeToLive = record.Header().Ttl
+				foundTTL = true
 			}
 		}
 	}

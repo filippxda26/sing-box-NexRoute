@@ -87,3 +87,58 @@ func TestDNSHTTPSFallback(t *testing.T) {
 		})
 	}
 }
+
+// Negative answers remain valid when nobody has an HTTPS answer. A valid
+// service binding without ECH is not treated as an error. Other query types
+// and sequential groups keep their original first-success behavior.
+func TestDNSHTTPSFallbackControls(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	makeServer := func(tag string, delay time.Duration, rcode int, positive bool) *echFallbackServer {
+		return &echFallbackServer{
+			TransportAdapter: dns.NewTransportAdapter("test", tag, nil),
+			exchange: func(ctx context.Context, q *mDNS.Msg) (*mDNS.Msg, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(delay):
+				}
+				r := new(mDNS.Msg).SetReply(q)
+				r.Rcode = rcode
+				if positive {
+					r.Answer = []mDNS.RR{&mDNS.HTTPS{SVCB: mDNS.SVCB{
+						Hdr: mDNS.RR_Header{Name: q.Question[0].Name, Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 60},
+						Priority: 1, Target: ".", Value: []mDNS.SVCBKeyValue{&mDNS.SVCBAlpn{Alpn: []string{"h3"}}},
+					}}}
+				}
+				return r, nil
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name, strategy string
+		qtype uint16
+		secondDelay time.Duration
+		secondRcode int
+		positive, wantPositive bool
+		timeout time.Duration
+	}{
+		{"valid_https_without_ech", "parallel", mDNS.TypeHTTPS, 20*time.Millisecond, mDNS.RcodeSuccess, true, true, time.Second},
+		{"all_negative", "parallel", mDNS.TypeHTTPS, 20*time.Millisecond, mDNS.RcodeNameError, false, false, time.Second},
+		{"negative_then_timeout", "parallel", mDNS.TypeHTTPS, time.Second, mDNS.RcodeSuccess, true, false, 50*time.Millisecond},
+		{"negative_then_servfail", "parallel", mDNS.TypeHTTPS, 20*time.Millisecond, mDNS.RcodeServerFailure, false, false, time.Second},
+		{"ordinary_a_unchanged", "parallel", mDNS.TypeA, 100*time.Millisecond, mDNS.RcodeSuccess, false, false, time.Second},
+		{"ordinary_aaaa_unchanged", "parallel", mDNS.TypeAAAA, 100*time.Millisecond, mDNS.RcodeSuccess, false, false, time.Second},
+		{"sequential_unchanged", "sequential", mDNS.TypeHTTPS, 20*time.Millisecond, mDNS.RcodeSuccess, true, false, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := makeServer("first", 0, mDNS.RcodeSuccess, false)
+			second := makeServer("second", tc.secondDelay, tc.secondRcode, tc.positive)
+			strategy, err := CreateStrategy(tc.strategy, []adapter.DNSTransport{first, second}, logger, tc.timeout)
+			require.NoError(t, err)
+			r, err := strategy(context.Background(), new(mDNS.Msg).SetQuestion("ech.example.", tc.qtype))
+			require.NoError(t, err)
+			require.Equal(t, mDNS.RcodeSuccess, r.Rcode)
+			require.Equal(t, tc.wantPositive, len(r.Answer) != 0)
+		})
+	}
+}
