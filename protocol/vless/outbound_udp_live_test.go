@@ -8,12 +8,15 @@ import (
 	"encoding/base64"
 	stdjson "encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	box "github.com/sagernet/sing-box"
@@ -224,21 +227,21 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
 			matched := func() bool {
-			for _, member := range selector.All() {
-				matches := member == node
-				for _, providerTag := range providerTags {
-					matches = matches || member == providerTag+"/"+node
+				for _, member := range selector.All() {
+					matches := member == node
+					for _, providerTag := range providerTags {
+						matches = matches || member == providerTag+"/"+node
+					}
+					if !matches {
+						continue
+					}
+					current, loaded := instance.Outbound().Outbound(member)
+					if loaded && selector.SelectOutbound(member) {
+						actualTag, candidate = member, current
+						return true
+					}
 				}
-				if !matches {
-					continue
-				}
-				current, loaded := instance.Outbound().Outbound(member)
-				if loaded && selector.SelectOutbound(member) {
-					actualTag, candidate = member, current
-					return true
-				}
-			}
-			return false
+				return false
 			}()
 			if matched {
 				break
@@ -263,14 +266,37 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 		t.Logf("selected static node: %s (%s)", outbound.Tag(), outbound.Type())
 	}
 
-	// A fresh HTTP/3 transport for each request; no HTTP/2 or HTTP/1 fallback.
-	// Keep a session cache for the repeated connection to the same endpoint.
-	for _, target := range []struct {
+	// Each case gets an independent session cache. The direct comparison is
+	// opt-in; the test host must itself have a direct route to the destination.
+	type liveTarget struct {
 		name, url string
-	}{
-		{"control", "https://fp.impersonate.pro/api/http3"},
-		{"browserleaks", "https://quic.browserleaks.com/"},
-	} {
+		dialer    adapter.Outbound
+		ech       []byte
+		pinned    string
+	}
+	targets := []liveTarget{
+		{name: "control", url: "https://fp.impersonate.pro/api/http3", dialer: outbound},
+		{name: "browserleaks", url: "https://quic.browserleaks.com/", dialer: outbound, pinned: os.Getenv("NEXROUTE_LIVE_BROWSERLEAKS_ADDR")},
+	}
+	if os.Getenv("NEXROUTE_LIVE_COMPARE_ECH") == "1" {
+		pinned, ech := liveBrowserLeaksDNS(t)
+		directOutbound, ok := instance.Outbound().Outbound(directTag)
+		require.True(t, ok)
+		require.Equal(t, "direct", directOutbound.Type())
+		const browserLeaksURL = "https://quic.browserleaks.com/"
+		targets = []liveTarget{
+			{name: "germany_no_ech", url: browserLeaksURL, dialer: outbound, pinned: pinned},
+			{name: "germany_ech", url: browserLeaksURL, dialer: outbound, pinned: pinned, ech: ech},
+			{name: "direct_no_ech", url: browserLeaksURL, dialer: directOutbound, pinned: pinned},
+			{name: "direct_ech", url: browserLeaksURL, dialer: directOutbound, pinned: pinned, ech: ech},
+		}
+	} else if value := os.Getenv("NEXROUTE_LIVE_ECH"); value != "" {
+		ech, err := base64.StdEncoding.DecodeString(value)
+		require.NoError(t, err)
+		targets[1].ech = ech
+	}
+	// A fresh HTTP/3 transport for each request; no HTTP/2 or HTTP/1 fallback.
+	for _, target := range targets {
 		t.Run(target.name, func(t *testing.T) {
 			cache := tls.NewLRUClientSessionCache(4)
 			for attempt := 1; attempt <= 2; attempt++ {
@@ -280,27 +306,15 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 					ClientSessionCache: cache,
 					CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
 				}
-				// Optional real ECHConfigList from DNS HTTPS record, base64.
-				// It is public metadata, not the VLESS server's private key.
-				if target.name == "browserleaks" {
-					if value := os.Getenv("NEXROUTE_LIVE_ECH"); value != "" {
-						ech, err := base64.StdEncoding.DecodeString(value)
-						require.NoError(t, err)
-						tlsConfig.EncryptedClientHelloConfigList = ech
-					}
-				}
+				tlsConfig.EncryptedClientHelloConfigList = target.ech
 				transport := &http3.Transport{
 					TLSClientConfig: tlsConfig,
 					Dial: func(ctx context.Context, address string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 						destination := M.ParseSocksaddr(address)
-						// Optional pinned real destination to compare with the
-						// browser without changing the TLS server name.
-						if target.name == "browserleaks" {
-							if pinned := os.Getenv("NEXROUTE_LIVE_BROWSERLEAKS_ADDR"); pinned != "" {
-								destination = M.ParseSocksaddr(pinned)
-							}
+						if target.pinned != "" {
+							destination = M.ParseSocksaddr(target.pinned)
 						}
-						udpConn, err := outbound.DialContext(ctx, N.NetworkUDP, destination)
+						udpConn, err := target.dialer.DialContext(ctx, N.NetworkUDP, destination)
 						if err != nil {
 							return nil, err
 						}
@@ -328,10 +342,90 @@ func TestVLESSLiveHTTP3(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, 3, response.ProtoMajor, "HTTP/3 required")
 					require.NotNil(t, response.TLS)
+					if len(target.ech) != 0 {
+						require.True(t, response.TLS.ECHAccepted, "ECH was not accepted")
+					}
 					t.Logf("attempt %d: %s %d, resumed=%v, ECH accepted=%v", attempt, response.Proto, response.StatusCode, response.TLS.DidResume, response.TLS.ECHAccepted)
 					require.False(t, strings.HasPrefix(response.Status, "5"), "server error")
 				}()
 			}
 		})
 	}
+}
+
+// Query the same resolver for HTTPS and A records just once, then pin every
+// comparison to the same real IPv4 endpoint and exact ECHConfigList.
+func liveBrowserLeaksDNS(t *testing.T) (string, []byte) {
+	t.Helper()
+	resolver := os.Getenv("NEXROUTE_LIVE_DNS")
+	if resolver == "" {
+		resolver = "192.168.1.1:53"
+	}
+	const host = "quic.browserleaks.com."
+	exchange := func(qtype uint16) *mDNS.Msg {
+		t.Helper()
+		query := new(mDNS.Msg)
+		query.SetQuestion(host, qtype)
+		query.SetEdns0(1232, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		response, _, err := (&mDNS.Client{Net: "udp", Timeout: 5 * time.Second}).ExchangeContext(ctx, query, resolver)
+		cancel()
+		if err != nil || response == nil || response.Truncated {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			response, _, err = (&mDNS.Client{Net: "tcp", Timeout: 5 * time.Second}).ExchangeContext(ctx, query, resolver)
+			cancel()
+		}
+		require.NoError(t, err, "DNS query type %d", qtype)
+		require.NotNil(t, response)
+		require.Equal(t, mDNS.RcodeSuccess, response.Rcode, "DNS query type %d", qtype)
+		return response
+	}
+	var ech []byte
+	var bestPriority uint16
+	for _, rr := range exchange(mDNS.TypeHTTPS).Answer {
+		record, ok := rr.(*mDNS.HTTPS)
+		if !ok || record.Priority == 0 || (record.Target != "." && !strings.EqualFold(record.Target, host)) {
+			continue
+		}
+		var recordECH []byte
+		var h3 bool
+		port := uint16(443)
+		for _, value := range record.Value {
+			switch value := value.(type) {
+			case *mDNS.SVCBECHConfig:
+				recordECH = value.ECH
+			case *mDNS.SVCBAlpn:
+				for _, alpn := range value.Alpn {
+					h3 = h3 || alpn == "h3"
+				}
+			case *mDNS.SVCBPort:
+				port = value.Port
+			}
+		}
+		if h3 && port == 443 && len(recordECH) > 0 && (bestPriority == 0 || record.Priority < bestPriority) {
+			ech, bestPriority = append([]byte(nil), recordECH...), record.Priority
+		}
+	}
+	require.NotEmpty(t, ech, "no HTTPS record with h3 and ECH for port 443")
+	var pinned string
+	fakeIPRange := netip.MustParsePrefix("198.18.0.0/15")
+	for _, rr := range exchange(mDNS.TypeA).Answer {
+		record, ok := rr.(*mDNS.A)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(record.A)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || fakeIPRange.Contains(ip) {
+			continue
+		}
+		pinned = net.JoinHostPort(ip.String(), "443")
+		break
+	}
+	require.NotEmpty(t, pinned, "no real IPv4 address returned; FakeIP is not valid for this comparison")
+	t.Logf("shared DNS endpoint: %s, ECHConfigList bytes=%d, HTTPS priority=%d", pinned, len(ech), bestPriority)
+	return pinned, ech
 }
