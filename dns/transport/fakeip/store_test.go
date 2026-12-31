@@ -962,6 +962,72 @@ func TestSecondRangeAddedAfterKill(t *testing.T) {
 
 // The loop saves in the background, and tries again after a failure, without waiting for
 // the next new name.
+func TestCloseRetriesTransientCacheWriteFailure(t *testing.T) {
+	t.Parallel()
+	storage := newFakeStorage()
+	store := newTestStore(t, storage, "198.18.0.0/15", "2001:2::/112")
+	ipv4 := mustCreate(t, store, "cached-v4.test")
+	ipv6, err := store.Create("cached-v6.test", true)
+	require.NoError(t, err)
+
+	attempts := 0
+	storage.onSave = func() {
+		attempts++
+		storage.fail = attempts == 1
+	}
+	require.NoError(t, store.Close())
+	require.Equal(t, 2, attempts)
+	storage.onSave = nil
+
+	restarted := newTestStore(t, storage, "198.18.0.0/15", "2001:2::/112")
+	name, found := restarted.Lookup(ipv4)
+	require.True(t, found)
+	require.Equal(t, "cached-v4.test", name)
+	name, found = restarted.Lookup(ipv6)
+	require.True(t, found)
+	require.Equal(t, "cached-v6.test", name)
+	require.NoError(t, restarted.Close())
+}
+
+func TestCloseRewritesTableAfterCacheRecreation(t *testing.T) {
+	t.Parallel()
+	storage := newFakeStorage()
+	store := newTestStore(t, storage, "198.18.0.0/15", "")
+	old := mustCreate(t, store, "already-saved.test")
+	require.NoError(t, store.save(saveRequest{}))
+	newAddress := mustCreate(t, store, "pending.test")
+
+	// Simulate the cache being recreated just as the final transaction starts.
+	// The transaction sees an empty table and succeeds with only its dirty set.
+	storage.onSave = func() {
+		storage.onSave = nil
+		clear(storage.table)
+		storage.generation++
+	}
+	require.NoError(t, store.Close())
+	restarted := newTestStore(t, storage, "198.18.0.0/15", "")
+	for expected, addr := range map[string]netip.Addr{
+		"already-saved.test": old,
+		"pending.test": newAddress,
+	} {
+		name, found := restarted.Lookup(addr)
+		require.True(t, found)
+		require.Equal(t, expected, name)
+	}
+	require.NoError(t, restarted.Close())
+}
+
+func TestCloseDoesNotHidePermanentCacheFailure(t *testing.T) {
+	t.Parallel()
+	storage := newFakeStorage()
+	store := newTestStore(t, storage, "198.18.0.0/15", "")
+	mustCreate(t, store, "unsaved.test")
+	attempts := 0
+	storage.onSave = func() { attempts++; storage.fail = true }
+	require.Error(t, store.Close())
+	require.Equal(t, closeSaveAttempts, attempts)
+}
+
 func TestBackgroundSave(t *testing.T) {
 	t.Parallel()
 	storage := newFakeStorage()

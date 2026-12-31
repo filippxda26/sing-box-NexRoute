@@ -36,6 +36,11 @@ const (
 	sweepInterval = time.Minute
 	// the pause before a save is tried again after one failed
 	saveRetry = time.Second
+	// A graceful reload has no background writer after Close begins. Give a
+	// transient cache write failure a bounded chance to recover before the
+	// last in-memory copy of the mappings is discarded.
+	closeSaveAttempts = 3
+	closeSaveRetry = 100 * time.Millisecond
 )
 
 // tableStorage keeps a plain table of addresses and domains for a store that answers from
@@ -511,10 +516,22 @@ func (s *Store) Close() error {
 	if s.loopDone != nil {
 		<-s.loopDone
 	}
-	err := s.save(saveRequest{clean: true})
-	if err != nil {
-		s.logger.Error("fakeip: save addresses on stop: ", err)
+	var err error
+	for attempt := 0; attempt < closeSaveAttempts; attempt++ {
+		err = s.save(saveRequest{clean: true})
+		if err == nil && (s.storage == nil || s.storage.FakeIPGeneration() == s.generation) {
+			return nil
+		}
+		// A cache recreation during a save also requires a full table write.
+		// save notices the new generation and marks all live records dirty.
+		if err == nil {
+			err = E.New("fakeip cache recreated during final save")
+		}
+		if attempt+1 < closeSaveAttempts {
+			time.Sleep(closeSaveRetry)
+		}
 	}
+	s.logger.Error("fakeip: save addresses on stop: ", err)
 	return err
 }
 
