@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -209,6 +211,9 @@ func (s *ProviderRemote) Close() error {
 
 const (
 	providerRetryFloor = time.Minute
+	// An empty provider cannot route traffic. Retry promptly when the initial
+	// fetch failed because the default route had not come up yet.
+	providerBootstrapRetryFloor = 5 * time.Second
 	// The backoff limit of a provider without update_interval, which still
 	// retries until it has content.
 	providerRetryCeiling = time.Hour
@@ -223,20 +228,24 @@ func (s *ProviderRemote) nextUpdateInterval(updateErr error) time.Duration {
 		s.retryInterval = 0
 		return s.updateInterval
 	}
-	s.retryInterval = nextProviderRetryInterval(s.retryInterval, s.updateInterval)
+	floor := providerRetryFloor
+	if s.lastUpdated.IsZero() && (errors.Is(updateErr, syscall.ENETUNREACH) || errors.Is(updateErr, syscall.EHOSTUNREACH)) {
+		floor = providerBootstrapRetryFloor
+	}
+	s.retryInterval = nextProviderRetryInterval(s.retryInterval, s.updateInterval, floor)
 	return s.retryInterval
 }
 
 // nextProviderRetryInterval doubles the wait after each consecutive failure
 // until it reaches the interval the provider was configured with.
-func nextProviderRetryInterval(previous, updateInterval time.Duration) time.Duration {
+func nextProviderRetryInterval(previous, updateInterval, floor time.Duration) time.Duration {
 	ceiling := updateInterval
 	if ceiling <= 0 {
 		ceiling = providerRetryCeiling
 	}
 	next := 2 * previous
-	if next < providerRetryFloor {
-		next = providerRetryFloor
+	if next < floor {
+		next = floor
 	}
 	if next > ceiling {
 		next = ceiling

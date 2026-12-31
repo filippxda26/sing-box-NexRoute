@@ -197,7 +197,7 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 		}
 		outbound = group.Selected(network)
 		if outbound == nil {
-			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
+			return nil, E.New("no available outbounds for ", strings.ToUpper(network), " in group: ", group.Tag())
 		}
 		chain = append(chain, outbound)
 	}

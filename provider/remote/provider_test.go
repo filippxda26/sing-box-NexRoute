@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
 	"time"
 
@@ -85,6 +86,27 @@ func TestProviderRetriesBackOffToTheConfiguredInterval(t *testing.T) {
 				t.Fatalf("the first failure after a success was retried after %s, expected %s", actual, testCase.expected[0])
 			}
 		})
+	}
+}
+
+func TestColdProviderRetriesUnreachableNetworkPromptly(t *testing.T) {
+	updateErr := &net.OpError{Op: "dial", Net: "udp", Err: syscall.ENETUNREACH}
+	remote := &ProviderRemote{updateInterval: time.Hour}
+	for _, expected := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second} {
+		if actual := remote.nextUpdateInterval(updateErr); actual != expected {
+			t.Fatalf("cold provider retried after %s, expected %s", actual, expected)
+		}
+	}
+	if actual := remote.nextUpdateInterval(nil); actual != time.Hour {
+		t.Fatalf("successful provider update scheduled after %s", actual)
+	}
+	if actual := remote.nextUpdateInterval(syscall.EHOSTUNREACH); actual != 5*time.Second {
+		t.Fatalf("unreachable host retried after %s", actual)
+	}
+	remote.lastUpdated = time.Now()
+	remote.nextUpdateInterval(nil)
+	if actual := remote.nextUpdateInterval(updateErr); actual != time.Minute {
+		t.Fatalf("warm provider retried after %s, expected normal backoff", actual)
 	}
 }
 

@@ -63,3 +63,14 @@ func TestResolveOutboundStopsAtAGroupThatDialsItsMembers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{selector, node}, chain)
 }
+
+func TestResolveOutboundDistinguishesUnavailableAndUnsupported(t *testing.T) {
+	selector := &groupTestSelector{groupTestOutbound: newGroupTestOutbound("selector", "empty")}
+	_, err := resolveOutbound(selector, N.NetworkTCP)
+	require.EqualError(t, err, "no available outbounds for TCP in group: empty")
+
+	node := &groupTestOutbound{outbound.NewAdapter("test", "udp-only", []string{N.NetworkUDP}, nil)}
+	selector.selected = node
+	_, err = resolveOutbound(selector, N.NetworkTCP)
+	require.EqualError(t, err, "TCP is not supported by outbound: udp-only")
+}
